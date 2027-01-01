@@ -202,12 +202,24 @@ class Database:
         )
         return await cursor.fetchone()
 
+    async def transfer_conflicts(self, source_guild_id: int, target_guild_id: int) -> int:
+        cursor = await self.execute(
+            """SELECT COUNT(*) AS count
+               FROM birthdays s
+               JOIN birthdays t
+                 ON t.guild_id = %s AND t.user_id = s.user_id
+               WHERE s.guild_id = %s""",
+            (target_guild_id, source_guild_id),
+        )
+        return (await cursor.fetchone())["count"]
+
     async def transfer_guild_data(
         self,
         source_guild_id: int,
         target_guild_id: int,
         *,
         target_guild_name: str | None = None,
+        overwrite: bool = False,
     ) -> dict | None:
         if source_guild_id == target_guild_id:
             raise ValueError("Source and target servers must differ")
@@ -234,6 +246,69 @@ class Database:
                 (source_guild_id,),
             )
             total_birthdays = (await cursor.fetchone())["count"]
+            if overwrite:
+                cursor = await connection.execute(
+                    """SELECT COUNT(*) AS count
+                       FROM birthdays s
+                       JOIN birthdays t
+                         ON t.guild_id = %s AND t.user_id = s.user_id
+                       WHERE s.guild_id = %s""",
+                    (target_guild_id, source_guild_id),
+                )
+                overwritten_birthdays = (await cursor.fetchone())["count"]
+                cursor = await connection.execute(
+                    """INSERT INTO birthdays (
+                           guild_id, user_id, month, day, timezone, announcement_time,
+                           reminders, enabled, skip_date, left_at, updated_at, media, media_name
+                       )
+                       SELECT
+                           %s, user_id, month, day, timezone, announcement_time,
+                           reminders, enabled, skip_date, NULL, now(), media, media_name
+                       FROM birthdays
+                       WHERE guild_id = %s
+                       ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                           month = EXCLUDED.month,
+                           day = EXCLUDED.day,
+                           timezone = EXCLUDED.timezone,
+                           announcement_time = EXCLUDED.announcement_time,
+                           reminders = EXCLUDED.reminders,
+                           enabled = EXCLUDED.enabled,
+                           skip_date = EXCLUDED.skip_date,
+                           left_at = NULL,
+                           updated_at = now(),
+                           media = EXCLUDED.media,
+                           media_name = EXCLUDED.media_name
+                       RETURNING user_id""",
+                    (target_guild_id, source_guild_id),
+                )
+                transferred_user_ids = [row["user_id"] for row in await cursor.fetchall()]
+                transferred_deliveries = 0
+                if transferred_user_ids:
+                    cursor = await connection.execute(
+                        """INSERT INTO deliveries (
+                               guild_id, user_id, birthday, kind, attempted_at, status
+                           )
+                           SELECT %s, user_id, birthday, kind, attempted_at, status
+                           FROM deliveries
+                           WHERE guild_id = %s AND user_id = ANY(%s::bigint[])
+                           ON CONFLICT (guild_id, user_id, birthday, kind) DO UPDATE SET
+                               attempted_at = EXCLUDED.attempted_at,
+                               status = EXCLUDED.status
+                           RETURNING user_id""",
+                        (target_guild_id, source_guild_id, transferred_user_ids),
+                    )
+                    transferred_deliveries = len(await cursor.fetchall())
+                await connection.execute(
+                    "DELETE FROM guild_settings WHERE guild_id = %s",
+                    (source_guild_id,),
+                )
+                return {
+                    "transferred_birthdays": len(transferred_user_ids),
+                    "skipped_birthdays": 0,
+                    "overwritten_birthdays": overwritten_birthdays,
+                    "transferred_deliveries": transferred_deliveries,
+                }
+
             cursor = await connection.execute(
                 """INSERT INTO birthdays (
                        guild_id, user_id, month, day, timezone, announcement_time,
@@ -263,13 +338,24 @@ class Database:
                     (target_guild_id, source_guild_id, transferred_user_ids),
                 )
                 transferred_deliveries = len(await cursor.fetchall())
-            await connection.execute(
-                "DELETE FROM guild_settings WHERE guild_id = %s",
-                (source_guild_id,),
-            )
+                await connection.execute(
+                    "DELETE FROM deliveries WHERE guild_id = %s AND user_id = ANY(%s::bigint[])",
+                    (source_guild_id, transferred_user_ids),
+                )
+                await connection.execute(
+                    "DELETE FROM birthdays WHERE guild_id = %s AND user_id = ANY(%s::bigint[])",
+                    (source_guild_id, transferred_user_ids),
+                )
+            skipped_birthdays = total_birthdays - len(transferred_user_ids)
+            if skipped_birthdays == 0:
+                await connection.execute(
+                    "DELETE FROM guild_settings WHERE guild_id = %s",
+                    (source_guild_id,),
+                )
             return {
                 "transferred_birthdays": len(transferred_user_ids),
-                "skipped_birthdays": total_birthdays - len(transferred_user_ids),
+                "skipped_birthdays": skipped_birthdays,
+                "overwritten_birthdays": 0,
                 "transferred_deliveries": transferred_deliveries,
             }
 

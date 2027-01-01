@@ -169,16 +169,20 @@ async def test_transfer_guild_data_moves_and_keeps_target_conflicts(db):
     await db.save_profile(4, 2, 11, 20, "Europe/London", [], b"tgt-media-2", "tgt2.png")
     await db.configure(4, channel_id=40, enabled=True, guild_name="Old Target")
 
-    result = await db.transfer_guild_data(1, 4, target_guild_name="New Target")
+    assert await db.transfer_conflicts(1, 4) == 1
+
+    # Default skip mode moves non-conflicting user 3 and leaves conflicting user 2 in source.
+    result = await db.transfer_guild_data(1, 4, target_guild_name="New Target", overwrite=False)
     assert result == {
         "transferred_birthdays": 1,
         "skipped_birthdays": 1,
+        "overwritten_birthdays": 0,
         "transferred_deliveries": 1,
     }
 
-    # Source is completely deleted.
-    assert await db.settings(1) is None
-    assert await db.get_profile(1, 2) is None
+    # Conflicting user 2 remains in source; moved user 3 was removed from source.
+    assert await db.settings(1) is not None
+    assert await db.get_profile(1, 2) is not None
     assert await db.get_profile(1, 3) is None
 
     # Target preserves channel/enabled, keeps user 2, moves user 3 with left_at cleared.
@@ -198,22 +202,39 @@ async def test_transfer_guild_data_moves_and_keeps_target_conflicts(db):
         b"src-media-3",
         None,
     )
-    # Only moved user 3's delivery transferred; conflicting user 2's source delivery did not.
     target_export = await db.export_guild_data(4, include_media=False)
     assert [(d["user_id"], d["birthday"]) for d in target_export["deliveries"]] == [
         (3, date(2027, 8, 15))
     ]
 
+    # Overwrite mode replaces conflicting user 2 on target and deletes source completely.
+    ow_result = await db.transfer_guild_data(1, 4, target_guild_name="New Target", overwrite=True)
+    assert ow_result == {
+        "transferred_birthdays": 1,
+        "skipped_birthdays": 0,
+        "overwritten_birthdays": 1,
+        "transferred_deliveries": 1,
+    }
+    assert await db.settings(1) is None
+    overwritten = await db.get_profile(4, 2, media=True)
+    assert (overwritten["month"], overwritten["day"], overwritten["media"]) == (
+        5,
+        1,
+        b"src-media-2",
+    )
+
     # Transferring from a server with no data returns None.
     assert await db.transfer_guild_data(1, 4) is None
 
-    # Transferring to a brand-new server leaves target channel unset and scheduling disabled.
+    # Transferring to a brand-new server with 0 conflicts deletes source and leaves target disabled.
     result2 = await db.transfer_guild_data(4, 5, target_guild_name="Fresh Target")
     assert result2 == {
         "transferred_birthdays": 2,
         "skipped_birthdays": 0,
-        "transferred_deliveries": 1,
+        "overwritten_birthdays": 0,
+        "transferred_deliveries": 2,
     }
+    assert await db.settings(4) is None
     assert await db.settings(5) == {
         "guild_id": 5,
         "channel_id": None,

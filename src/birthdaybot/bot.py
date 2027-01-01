@@ -22,11 +22,12 @@ def parse_owner_ids(value: str | None) -> frozenset[int]:
         token = raw.strip()
         if not token:
             continue
-        if not token.isascii() or not token.isdigit() or int(token) <= 0:
-            raise ValueError(
-                "BOT_OWNER_IDS must be a comma-separated list of positive Discord user IDs"
-            )
-        owner_ids.add(int(token))
+        if not (token.isascii() and token.isdigit() and 15 <= len(token) <= 21):
+            raise ValueError("BOT_OWNER_IDS must be a comma-separated list of Discord user IDs")
+        number = int(token)
+        if number >= 2**63:
+            raise ValueError("BOT_OWNER_IDS must be a comma-separated list of Discord user IDs")
+        owner_ids.add(number)
     return frozenset(owner_ids)
 
 

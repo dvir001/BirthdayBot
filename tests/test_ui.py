@@ -122,12 +122,12 @@ async def test_commands_register_without_login():
         "birthday",
         "birthdays",
         "birthday-admin",
-        "bot-owner",
+        "admin",
     }
     assert not bot.intents.members
     assert not bot.intents.message_content
     assert len(bot.tree.get_command("birthday-admin").commands) == 2
-    owner = bot.tree.get_command("bot-owner")
+    owner = bot.tree.get_command("admin")
     assert {sub.name for sub in owner.commands} == {"servers", "transfer", "export", "leave"}
     assert (
         owner.allowed_contexts.guild,
@@ -252,15 +252,17 @@ def test_parse_owner_ids():
     assert parse_owner_ids(None) == frozenset()
     assert parse_owner_ids("   ") == frozenset()
     assert parse_owner_ids("123456789012345678") == frozenset({123456789012345678})
-    assert parse_owner_ids(" 111, 222 ,111, ") == frozenset({111, 222})
-    for bad in ("abc", "0", "-5", "111 222", "123_456"):
+    assert parse_owner_ids(" 111111111111111111, 222222222222222222 ,111111111111111111, ") == (
+        frozenset({111111111111111111, 222222222222222222})
+    )
+    for bad in ("abc", "0", "-5", "123", "111 222", "123_456", str(2**63)):
         with pytest.raises(ValueError, match="BOT_OWNER_IDS"):
             parse_owner_ids(bad)
 
 
 def test_parse_guild_id():
     assert parse_guild_id(" 123456789012345678 ") == 123456789012345678
-    for bad in ("", "0", "-1", "abc", "12 34"):
+    for bad in ("", "0", "-1", "123", "abc", "12 34", str(2**63)):
         assert parse_guild_id(bad) is None
 
 
@@ -280,17 +282,25 @@ async def test_setup_hook_excludes_dm_only_commands_from_test_guild_sync(monkeyp
     assert guild.id == 999
     guild_commands = {command.name for command in bot.tree.get_commands(guild=guild)}
     assert guild_commands == {"birthday", "birthdays", "birthday-admin"}
+    admin_cmd = bot.tree.get_command("admin")
+    assert admin_cmd is not None
+    assert (
+        admin_cmd.allowed_contexts.guild,
+        admin_cmd.allowed_contexts.dm_channel,
+        admin_cmd.allowed_contexts.private_channel,
+    ) == (False, True, False)
+    assert (admin_cmd.allowed_installs.guild, admin_cmd.allowed_installs.user) == (True, False)
     await bot.close()
 
 
 def test_server_list_pages_formats_connected_and_left_servers():
     guilds = [
-        SimpleNamespace(id=200, name="Zeta"),
-        SimpleNamespace(id=100, name="Alpha *Guild*"),
+        SimpleNamespace(id=200000000000000000, name="Zeta"),
+        SimpleNamespace(id=100000000000000000, name="Alpha *Guild*"),
     ]
     summaries = [
         {
-            "guild_id": 100,
+            "guild_id": 100000000000000000,
             "guild_name": "Alpha *Guild*",
             "channel_id": 50,
             "enabled": True,
@@ -299,7 +309,7 @@ def test_server_list_pages_formats_connected_and_left_servers():
             "delivery_count": 4,
         },
         {
-            "guild_id": 300,
+            "guild_id": 300000000000000000,
             "guild_name": "Old Guild",
             "channel_id": 60,
             "enabled": False,
@@ -308,7 +318,7 @@ def test_server_list_pages_formats_connected_and_left_servers():
             "delivery_count": 5,
         },
         {
-            "guild_id": 400,
+            "guild_id": 400000000000000000,
             "guild_name": None,
             "channel_id": None,
             "enabled": False,
@@ -323,13 +333,21 @@ def test_server_list_pages_formats_connected_and_left_servers():
     body = pages[0]
     assert "**Connected servers (2)**" in body
     assert (
-        "- Alpha \\*Guild\\* (`100`) — 3 birthdays (1 media), 4 deliveries, scheduling Enabled"
-        in body
-    )
-    assert "- Zeta (`200`) — no saved data" in body
+        "- Alpha \\*Guild\\* (`100000000000000000`) — "
+        "3 birthdays (1 media), 4 deliveries, scheduling Enabled"
+    ) in body
+    assert "- Zeta (`200000000000000000`) — no saved data" in body
     assert "**Left servers with saved data (2)**" in body
-    assert "- Old Guild (`300`) — 2 birthdays (0 media), 5 deliveries" in body
-    assert "- Unknown server (`400`) — 0 birthdays (0 media), 0 deliveries" in body
+    assert "- Old Guild (`300000000000000000`) — 2 birthdays (0 media), 5 deliveries" in body
+    assert "- Unknown server (`400000000000000000`) — 0 birthdays (0 media), 0 deliveries" in body
+
+    active_only = server_list_pages(guilds, summaries, status="active")[0]
+    assert "**Connected servers (2)**" in active_only
+    assert "Left servers with saved data" not in active_only
+
+    left_only = server_list_pages(guilds, summaries, status="left")[0]
+    assert "**Left servers with saved data (2)**" in left_only
+    assert "Connected servers" not in left_only
 
     split_pages = server_list_pages(guilds, summaries, limit=120)
     assert len(split_pages) > 1
@@ -337,13 +355,14 @@ def test_server_list_pages_formats_connected_and_left_servers():
 
 
 async def test_owner_commands_enforce_dm_and_owner_ids():
-    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    owner = 111111111111111111
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={owner})
     bot.db = SimpleNamespace(server_summaries=AsyncMock(return_value=[]), close=AsyncMock())
-    servers_cmd = bot.tree.get_command("bot-owner").get_command("servers")
+    servers_cmd = bot.tree.get_command("admin").get_command("servers")
 
     guild_interaction = SimpleNamespace(
         guild_id=10,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
@@ -354,7 +373,7 @@ async def test_owner_commands_enforce_dm_and_owner_ids():
 
     stranger_interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=99),
+        user=SimpleNamespace(id=999999999999999999),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
@@ -365,7 +384,7 @@ async def test_owner_commands_enforce_dm_and_owner_ids():
 
     owner_interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
@@ -376,9 +395,12 @@ async def test_owner_commands_enforce_dm_and_owner_ids():
 
 
 async def test_owner_transfer_confirms_and_moves_data(monkeypatch):
-    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    owner = 111111111111111111
+    src_id = 100000000000000001
+    dst_id = 200000000000000002
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={owner})
     source_summary = {
-        "guild_id": 100,
+        "guild_id": src_id,
         "guild_name": "Old Server",
         "channel_id": 10,
         "enabled": True,
@@ -388,50 +410,91 @@ async def test_owner_transfer_confirms_and_moves_data(monkeypatch):
     }
     bot.db = SimpleNamespace(
         server_summary=AsyncMock(return_value=source_summary),
+        transfer_conflicts=AsyncMock(return_value=1),
         transfer_guild_data=AsyncMock(
             return_value={
                 "transferred_birthdays": 2,
                 "skipped_birthdays": 1,
+                "overwritten_birthdays": 0,
                 "transferred_deliveries": 2,
             }
         ),
         close=AsyncMock(),
     )
-    target_guild = SimpleNamespace(id=200, name="New Server")
-    monkeypatch.setattr(bot, "get_guild", lambda gid: target_guild if gid == 200 else None)
+    target_guild = SimpleNamespace(id=dst_id, name="New Server")
+    monkeypatch.setattr(bot, "get_guild", lambda gid: target_guild if gid == dst_id else None)
 
-    transfer_cmd = bot.tree.get_command("bot-owner").get_command("transfer")
+    transfer_cmd = bot.tree.get_command("admin").get_command("transfer")
     interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=AsyncMock())),
     )
-    await transfer_cmd.callback(interaction, "100", "200")
+    await transfer_cmd.callback(interaction, str(src_id), str(dst_id), "skip")
 
     view = interaction.followup.send.await_args.kwargs["view"]
     assert isinstance(view, ConfirmTransferView)
+    assert view.confirm.style == discord.ButtonStyle.primary
     confirm_interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
     assert await view.interaction_check(confirm_interaction)
     await view.confirm.callback(confirm_interaction)
 
-    bot.db.transfer_guild_data.assert_awaited_once_with(100, 200, target_guild_name="New Server")
+    bot.db.transfer_guild_data.assert_awaited_once_with(
+        src_id, dst_id, target_guild_name="New Server", overwrite=False
+    )
     result_text = confirm_interaction.edit_original_response.await_args.kwargs["content"]
     assert "2 birthdays moved" in result_text
-    assert "1 existing target birthdays kept" in result_text
+    assert "Skipped 1 conflicting birthdays" in result_text
+
+    # Overwrite with conflicts warns and styles button as danger.
+    bot.db.transfer_guild_data = AsyncMock(
+        return_value={
+            "transferred_birthdays": 3,
+            "skipped_birthdays": 0,
+            "overwritten_birthdays": 1,
+            "transferred_deliveries": 2,
+        }
+    )
+    ow_interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=owner),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=AsyncMock())),
+    )
+    await transfer_cmd.callback(ow_interaction, str(src_id), str(dst_id), "overwrite")
+    ow_view = ow_interaction.followup.send.await_args.kwargs["view"]
+    assert ow_view.confirm.style == discord.ButtonStyle.danger
+    assert "overwritten permanently" in ow_interaction.followup.send.await_args.args[0]
+
+    ow_confirm = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=owner),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await ow_view.confirm.callback(ow_confirm)
+    bot.db.transfer_guild_data.assert_awaited_once_with(
+        src_id, dst_id, target_guild_name="New Server", overwrite=True
+    )
+    assert (
+        "Overwrote 1 conflicting" in ow_confirm.edit_original_response.await_args.kwargs["content"]
+    )
     await bot.close()
 
 
 async def test_owner_export_sends_zip_parts_and_skipped_note(monkeypatch):
-    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    owner = 111111111111111111
+    gid = 100000000000000001
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={owner})
     export_data = {
         "settings": {
-            "guild_id": 100,
+            "guild_id": gid,
             "guild_name": "Archive Guild",
             "channel_id": 5,
             "enabled": True,
@@ -486,31 +549,33 @@ async def test_owner_export_sends_zip_parts_and_skipped_note(monkeypatch):
         export_guild_data=AsyncMock(return_value=export_data),
         close=AsyncMock(),
     )
-    monkeypatch.setattr(bot, "get_guild", lambda gid: None)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: None)
 
-    export_cmd = bot.tree.get_command("bot-owner").get_command("export")
+    export_cmd = bot.tree.get_command("admin").get_command("export")
     interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         filesize_limit=1000,
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
-    await export_cmd.callback(interaction, "100", True)
+    await export_cmd.callback(interaction, str(gid), True)
 
-    bot.db.export_guild_data.assert_awaited_once_with(100, include_media=True)
+    bot.db.export_guild_data.assert_awaited_once_with(gid, include_media=True)
     calls = interaction.followup.send.await_args_list
     assert len(calls) >= 2
     assert "Skipped 1 media file(s)" in calls[0].args[0]
     assert "3" in calls[0].args[0]
-    assert calls[0].kwargs["file"].filename.startswith("birthdaybot-server-100-part1-of-")
+    assert calls[0].kwargs["file"].filename.startswith(f"birthdaybot-server-{gid}-part1-of-")
     await bot.close()
 
 
 async def test_owner_leave_keeps_or_deletes_data(monkeypatch):
-    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    owner = 111111111111111111
+    gid = 100000000000000001
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={owner})
     summary = {
-        "guild_id": 100,
+        "guild_id": gid,
         "guild_name": "Bye Guild",
         "channel_id": 5,
         "enabled": True,
@@ -518,35 +583,35 @@ async def test_owner_leave_keeps_or_deletes_data(monkeypatch):
         "media_count": 0,
         "delivery_count": 0,
     }
-    guild = SimpleNamespace(id=100, name="Bye Guild", leave=AsyncMock())
+    guild = SimpleNamespace(id=gid, name="Bye Guild", leave=AsyncMock())
     bot.db = SimpleNamespace(
         server_summary=AsyncMock(return_value=summary),
         update_guild_name=AsyncMock(),
         delete_guild_data=AsyncMock(return_value=True),
         close=AsyncMock(),
     )
-    monkeypatch.setattr(bot, "get_guild", lambda gid: guild if gid == 100 else None)
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild if guild_id == gid else None)
 
-    leave_cmd = bot.tree.get_command("bot-owner").get_command("leave")
+    leave_cmd = bot.tree.get_command("admin").get_command("leave")
 
     # Default: keep saved data
     interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=AsyncMock())),
     )
-    await leave_cmd.callback(interaction, "100", False)
+    await leave_cmd.callback(interaction, str(gid), False)
     view = interaction.followup.send.await_args.kwargs["view"]
     assert isinstance(view, ConfirmLeaveView)
     confirm_interaction = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
     await view.confirm.callback(confirm_interaction)
-    bot.db.update_guild_name.assert_awaited_once_with(100, "Bye Guild")
+    bot.db.update_guild_name.assert_awaited_once_with(gid, "Bye Guild")
     guild.leave.assert_awaited_once()
     bot.db.delete_guild_data.assert_not_awaited()
     assert "kept" in confirm_interaction.edit_original_response.await_args.kwargs["content"]
@@ -555,20 +620,63 @@ async def test_owner_leave_keeps_or_deletes_data(monkeypatch):
     guild.leave.reset_mock()
     interaction2 = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(return_value=AsyncMock())),
     )
-    await leave_cmd.callback(interaction2, "100", True)
+    await leave_cmd.callback(interaction2, str(gid), True)
     view2 = interaction2.followup.send.await_args.kwargs["view"]
     confirm_interaction2 = SimpleNamespace(
         guild_id=None,
-        user=SimpleNamespace(id=42),
+        user=SimpleNamespace(id=owner),
         response=SimpleNamespace(defer=AsyncMock()),
         edit_original_response=AsyncMock(),
     )
     await view2.confirm.callback(confirm_interaction2)
     guild.leave.assert_awaited_once()
-    bot.db.delete_guild_data.assert_awaited_once_with(100)
+    bot.db.delete_guild_data.assert_awaited_once_with(gid)
     assert "deleted" in confirm_interaction2.edit_original_response.await_args.kwargs["content"]
+    await bot.close()
+
+
+async def test_admin_autocomplete_and_timeout(monkeypatch):
+    owner = 111111111111111111
+    active_id = 600000000000000001
+    left_id = 600000000000000002
+    active = SimpleNamespace(id=active_id, name="Alpha Guild")
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={owner})
+    bot._connection._guilds = {active_id: active}
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        server_summaries=AsyncMock(
+            return_value=[
+                {"guild_id": active_id, "guild_name": "Alpha Guild", "birthday_count": 3},
+                {"guild_id": left_id, "guild_name": "Beta Left", "birthday_count": 5},
+            ]
+        ),
+    )
+
+    admin_group = bot.tree.get_command("admin")
+    leave_ac = admin_group.get_command("leave")._params["server"].autocomplete
+    export_ac = admin_group.get_command("export")._params["server"].autocomplete
+
+    stranger = SimpleNamespace(guild_id=None, user=SimpleNamespace(id=999999999999999999))
+    dm_owner = SimpleNamespace(guild_id=None, user=SimpleNamespace(id=owner))
+    assert await leave_ac(stranger, "") == []
+    assert await export_ac(stranger, "") == []
+
+    active_choices = await leave_ac(dm_owner, "alpha")
+    assert [(c.value, "Alpha Guild" in c.name) for c in active_choices] == [(str(active_id), True)]
+    assert await leave_ac(dm_owner, "beta") == []
+
+    data_choices = await export_ac(dm_owner, "beta")
+    assert len(data_choices) == 1
+    assert data_choices[0].value == str(left_id)
+    assert "[left]" in data_choices[0].name and "5 birthdays" in data_choices[0].name
+
+    view = ConfirmLeaveView(bot, owner, active_id, False)
+    view.message = SimpleNamespace(edit=AsyncMock())
+    await view.on_timeout()
+    view.message.edit.assert_awaited_once()
+    assert "expired" in view.message.edit.await_args.kwargs["content"]
     await bot.close()
