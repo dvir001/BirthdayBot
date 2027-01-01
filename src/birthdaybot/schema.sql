@@ -1,8 +1,12 @@
 CREATE TABLE IF NOT EXISTS guild_settings (
     guild_id BIGINT PRIMARY KEY,
     channel_id BIGINT,
-    enabled BOOLEAN NOT NULL DEFAULT FALSE
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    guild_name TEXT
 );
+
+ALTER TABLE guild_settings
+    ADD COLUMN IF NOT EXISTS guild_name TEXT;
 
 CREATE TABLE IF NOT EXISTS birthdays (
     guild_id BIGINT NOT NULL REFERENCES guild_settings ON DELETE CASCADE,

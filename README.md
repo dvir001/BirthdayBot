@@ -14,6 +14,23 @@ native Discord forms, and PostgreSQL storage. Licensed under MIT.
 - `/birthday-admin channel`: sets the server's birthday text channel.
 - `/birthday-admin enabled`: enables or disables all scheduling for the server.
   Both administrator commands require Manage Server at runtime.
+- `/bot-owner servers` (DM only): lists every server the bot is currently in
+  with its name and ID, plus any left servers that still have saved data in
+  PostgreSQL.
+- `/bot-owner transfer` (DM only): moves all saved birthdays, media, and
+  delivery history from a source server to a connected target server, keeping
+  existing target birthdays on user conflict and leaving the target server's
+  channel and enabled settings unchanged. Deletes source server data after
+  moving.
+- `/bot-owner export` (DM only): exports a server's saved settings, birthdays,
+  delivery history, and optional media to ZIP archive(s), automatically
+  splitting across multiple ZIP attachments if needed for Discord's DM upload
+  limit.
+- `/bot-owner leave` (DM only): makes the bot leave a connected server, keeping
+  saved data by default or deleting it when `delete_data` is set to `True`.
+  All `/bot-owner` commands require the caller's Discord user ID to be listed
+  in `BOT_OWNER_IDS` and require global command registration
+  (`DISCORD_TEST_GUILD_ID` unset).
 
 Birthdays use day/month only. Announcements and selected day/week/month reminders
 use the member's configured local time and IANA timezone. The bot checks every minute
@@ -62,10 +79,14 @@ uv run --env-file .env birthdaybot
 
 For local execution, change the database hostname from `birthdaybot-db` to the
 hostname of your PostgreSQL instance. No Docker installation is required on a development
-machine. Set optional `DISCORD_TEST_GUILD_ID` for immediate development command
+machine. Set `BOT_OWNER_IDS` to one or more comma-separated Discord user IDs to
+enable the private DM `/bot-owner` commands; when unset or empty, owner commands
+deny all callers. Set optional `DISCORD_TEST_GUILD_ID` for immediate development command
 registration in one server; otherwise commands are registered globally and may
-take time to propagate. Production should leave this unset. The bot creates its
-initial schema on startup. Back up the database before future schema upgrades.
+take time to propagate. Production should leave `DISCORD_TEST_GUILD_ID` unset
+(DM-only owner commands are excluded from test-guild sync and require global
+registration). The bot creates its initial schema on startup. Back up the
+database before future schema upgrades.
 
 In Discord, configure `/birthday-admin channel`, then `/birthday-admin enabled True`.
 The bot starts disabled in each server until an administrator enables it.

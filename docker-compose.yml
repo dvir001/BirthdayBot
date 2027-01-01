@@ -12,6 +12,7 @@ services:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?Set DISCORD_TOKEN in .env}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       MAX_MEDIA_MB: ${MAX_MEDIA_MB:-10}
+      BOT_OWNER_IDS: ${BOT_OWNER_IDS:-}
     depends_on:
       birthdaybot-db:
         condition: service_healthy

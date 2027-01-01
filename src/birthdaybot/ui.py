@@ -15,6 +15,7 @@ from birthdaybot.calendar import (
     next_birthday_start,
     upcoming_birthday,
 )
+from birthdaybot.export import DEFAULT_EXPORT_MAX_BYTES, build_server_export_zips
 from birthdaybot.i18n import t
 from birthdaybot.media import (
     BYTES_PER_MB,
@@ -205,6 +206,7 @@ class BirthdayModal(discord.ui.Modal):
                     t(str(error), max_media_mb=self.max_media_mb), ephemeral=True
                 )
                 return
+        guild = getattr(interaction, "guild", None)
         await self.bot.db.save_profile(
             self.guild_id,
             self.user_id,
@@ -215,6 +217,7 @@ class BirthdayModal(discord.ui.Modal):
             data,
             filename,
             self.announcement_time,
+            guild_name=guild.name if guild else None,
         )
         content, view = await dashboard(self.bot, self.guild_id, self.user_id, self.operator_id)
         await interaction.followup.send(content, view=view, ephemeral=True)
@@ -594,6 +597,251 @@ def birthday_list(rows: list[dict], now: datetime, limit: int = 2000) -> list[st
     return pages
 
 
+def parse_guild_id(raw: str) -> int | None:
+    token = raw.strip()
+    if not token.isascii() or not token.isdigit():
+        return None
+    guild_id = int(token)
+    return guild_id if guild_id > 0 else None
+
+
+def paginate_lines(lines: list[str], limit: int = 2000) -> list[str]:
+    pages: list[str] = []
+    page = ""
+    for line in lines:
+        if not page:
+            page = line
+        elif len(page) + 1 + len(line) > limit:
+            pages.append(page)
+            page = line
+        else:
+            page += "\n" + line
+    if page:
+        pages.append(page)
+    return pages
+
+
+def _server_name(name: str | None) -> str:
+    return discord.utils.escape_markdown(name) if name else t("owner.unknown_server")
+
+
+def _connected_summary_text(summary: dict | None) -> str:
+    if summary is None:
+        return t("owner.server_no_data")
+    state = t(
+        "state.active" if summary["enabled"] and summary["channel_id"] else "state.server_disabled"
+    )
+    return t(
+        "owner.server_data_summary",
+        birthdays=summary["birthday_count"],
+        media=summary["media_count"],
+        deliveries=summary["delivery_count"],
+        state=state,
+    )
+
+
+def _left_summary_text(summary: dict) -> str:
+    return t(
+        "owner.server_left_summary",
+        birthdays=summary["birthday_count"],
+        media=summary["media_count"],
+        deliveries=summary["delivery_count"],
+    )
+
+
+def server_list_pages(guilds, summaries: list[dict], limit: int = 2000) -> list[str]:
+    summary_by_id = {row["guild_id"]: row for row in summaries}
+    connected = sorted(guilds, key=lambda guild: (guild.name.casefold(), guild.id))
+    connected_ids = {guild.id for guild in connected}
+    left = sorted(
+        (row for row in summaries if row["guild_id"] not in connected_ids),
+        key=lambda row: ((row["guild_name"] or "").casefold(), row["guild_id"]),
+    )
+
+    lines = ["**" + t("owner.servers_connected_title", count=len(connected)) + "**"]
+    if connected:
+        for guild in connected:
+            lines.append(
+                t(
+                    "owner.server_connected_line",
+                    name=_server_name(guild.name),
+                    id=guild.id,
+                    summary=_connected_summary_text(summary_by_id.get(guild.id)),
+                )
+            )
+    else:
+        lines.append(t("owner.servers_empty"))
+
+    lines.append("")
+    lines.append("**" + t("owner.servers_left_title", count=len(left)) + "**")
+    if left:
+        for row in left:
+            lines.append(
+                t(
+                    "owner.server_left_line",
+                    name=_server_name(row["guild_name"]),
+                    id=row["guild_id"],
+                    summary=_left_summary_text(row),
+                )
+            )
+    else:
+        lines.append(t("owner.servers_empty"))
+
+    return paginate_lines(lines, limit=limit)
+
+
+def _format_skipped_media_note(skipped_media, max_length: int = 1000) -> str:
+    user_ids = [str(item.user_id) for item in skipped_media]
+    shown = []
+    used = 0
+    for user_id in user_ids:
+        addition = len(user_id) + (2 if shown else 0)
+        if used + addition > max_length - 20:
+            shown.append(t("result.export_skipped_more", count=len(user_ids) - len(shown)))
+            break
+        shown.append(user_id)
+        used += addition
+    return t("result.export_skipped_media", count=len(skipped_media), users=", ".join(shown))
+
+
+async def require_bot_owner(bot, interaction: discord.Interaction) -> bool:
+    if interaction.guild_id is not None:
+        await interaction.response.send_message(t("error.dm_only"), ephemeral=True)
+        return False
+    if interaction.user.id not in bot.owner_ids:
+        await interaction.response.send_message(t("error.bot_owner"), ephemeral=True)
+        return False
+    return True
+
+
+class OwnerView(discord.ui.View):
+    def __init__(self, bot, operator_id: int):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.operator_id = operator_id
+        self._acted = False
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.guild_id is not None:
+            await interaction.response.send_message(t("error.dm_only"), ephemeral=True)
+            return False
+        if interaction.user.id != self.operator_id or interaction.user.id not in self.bot.owner_ids:
+            await interaction.response.send_message(t("error.bot_owner"), ephemeral=True)
+            return False
+        return True
+
+    async def on_error(self, interaction, error, item):
+        await report_error(interaction, error)
+
+
+class ConfirmTransferView(OwnerView):
+    def __init__(
+        self,
+        bot,
+        operator_id: int,
+        source_id: int,
+        source_name: str,
+        target_id: int,
+        target_name: str,
+    ):
+        super().__init__(bot, operator_id)
+        self.source_id = source_id
+        self.source_name = source_name
+        self.target_id = target_id
+        self.target_name = target_name
+
+    @discord.ui.button(label=t("action.confirm_transfer"), style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if self._acted:
+            return
+        self._acted = True
+        self.stop()
+        await interaction.response.defer()
+        target_guild = self.bot.get_guild(self.target_id)
+        if target_guild is None:
+            await interaction.edit_original_response(
+                content=t("error.target_not_connected", id=self.target_id),
+                view=None,
+            )
+            return
+        result = await self.bot.db.transfer_guild_data(
+            self.source_id,
+            self.target_id,
+            target_guild_name=target_guild.name,
+        )
+        if result is None:
+            await interaction.edit_original_response(
+                content=t("error.no_server_data", id=self.source_id),
+                view=None,
+            )
+            return
+        await interaction.edit_original_response(
+            content=t(
+                "result.transferred",
+                source_name=self.source_name,
+                source_id=self.source_id,
+                target_name=_server_name(target_guild.name),
+                target_id=self.target_id,
+                moved=result["transferred_birthdays"],
+                skipped=result["skipped_birthdays"],
+                deliveries=result["transferred_deliveries"],
+            ),
+            view=None,
+        )
+
+    @discord.ui.button(label=t("action.cancel"))
+    async def cancel(self, interaction, button):
+        if self._acted:
+            return
+        self._acted = True
+        self.stop()
+        await interaction.response.edit_message(content=t("result.cancelled"), view=None)
+
+
+class ConfirmLeaveView(OwnerView):
+    def __init__(self, bot, operator_id: int, guild_id: int, delete_data: bool):
+        super().__init__(bot, operator_id)
+        self.guild_id = guild_id
+        self.delete_data = delete_data
+
+    @discord.ui.button(label=t("action.confirm_leave"), style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if self._acted:
+            return
+        self._acted = True
+        self.stop()
+        await interaction.response.defer()
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None:
+            await interaction.edit_original_response(
+                content=t("error.server_not_connected", id=self.guild_id),
+                view=None,
+            )
+            return
+        name = _server_name(guild.name)
+        has_data = (await self.bot.db.server_summary(guild.id)) is not None
+        if not self.delete_data:
+            await self.bot.db.update_guild_name(guild.id, guild.name)
+        await guild.leave()
+        if self.delete_data:
+            deleted = await self.bot.db.delete_guild_data(guild.id)
+            key = "result.left_deleted" if deleted else "result.left_no_data"
+        else:
+            key = "result.left_kept" if has_data else "result.left_no_data"
+        await interaction.edit_original_response(
+            content=t(key, name=name, id=guild.id),
+            view=None,
+        )
+
+    @discord.ui.button(label=t("action.cancel"))
+    async def cancel(self, interaction, button):
+        if self._acted:
+            return
+        self._acted = True
+        self.stop()
+        await interaction.response.edit_message(content=t("result.cancelled"), view=None)
+
+
 def register_commands(bot):
     @bot.tree.command(name="birthday", description=t("command.birthday"))
     @app_commands.guild_only()
@@ -640,7 +888,11 @@ def register_commands(bot):
             await interaction.response.send_message(t("error.channel"), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        await bot.db.configure(interaction.guild_id, channel_id=channel.id)
+        await bot.db.configure(
+            interaction.guild_id,
+            channel_id=channel.id,
+            guild_name=channel.guild.name,
+        )
         await interaction.followup.send(
             t("result.channel", channel=channel.mention), ephemeral=True
         )
@@ -654,10 +906,184 @@ def register_commands(bot):
         if enabled and (not settings or not settings["channel_id"]):
             await interaction.followup.send(t("error.no_channel"), ephemeral=True)
             return
-        await bot.db.configure(interaction.guild_id, enabled=enabled)
+        guild = getattr(interaction, "guild", None)
+        await bot.db.configure(
+            interaction.guild_id,
+            enabled=enabled,
+            guild_name=guild.name if guild else None,
+        )
         await interaction.followup.send(
             t("result.enabled", state=t("state.active" if enabled else "state.paused")),
             ephemeral=True,
         )
 
     bot.tree.add_command(admin)
+
+    owner = app_commands.Group(
+        name="bot-owner",
+        description=t("command.owner"),
+        allowed_contexts=app_commands.AppCommandContext(
+            guild=False, dm_channel=True, private_channel=False
+        ),
+    )
+
+    @owner.command(name="servers", description=t("command.owner_servers"))
+    async def owner_servers(interaction: discord.Interaction):
+        if not await require_bot_owner(bot, interaction):
+            return
+        await interaction.response.defer()
+        summaries = await bot.db.server_summaries()
+        for page in server_list_pages(bot.guilds, summaries):
+            await interaction.followup.send(page)
+
+    @owner.command(name="transfer", description=t("command.owner_transfer"))
+    @app_commands.describe(
+        source_server_id=t("command.source_server_option"),
+        target_server_id=t("command.target_server_option"),
+    )
+    async def owner_transfer(
+        interaction: discord.Interaction,
+        source_server_id: str,
+        target_server_id: str,
+    ):
+        if not await require_bot_owner(bot, interaction):
+            return
+        source_id = parse_guild_id(source_server_id)
+        target_id = parse_guild_id(target_server_id)
+        if source_id is None or target_id is None:
+            await interaction.response.send_message(t("error.server_id"), ephemeral=True)
+            return
+        if source_id == target_id:
+            await interaction.response.send_message(t("error.same_server"), ephemeral=True)
+            return
+        target_guild = bot.get_guild(target_id)
+        if target_guild is None:
+            await interaction.response.send_message(
+                t("error.target_not_connected", id=target_id), ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        source_summary = await bot.db.server_summary(source_id)
+        if source_summary is None:
+            await interaction.followup.send(t("error.no_server_data", id=source_id))
+            return
+        source_guild = bot.get_guild(source_id)
+        source_name = _server_name(
+            source_guild.name if source_guild else source_summary["guild_name"]
+        )
+        target_name = _server_name(target_guild.name)
+        view = ConfirmTransferView(
+            bot, interaction.user.id, source_id, source_name, target_id, target_name
+        )
+        await interaction.followup.send(
+            t(
+                "confirm.transfer",
+                source_name=source_name,
+                source_id=source_id,
+                target_name=target_name,
+                target_id=target_id,
+                birthdays=source_summary["birthday_count"],
+                media=source_summary["media_count"],
+                deliveries=source_summary["delivery_count"],
+            ),
+            view=view,
+        )
+
+    @owner.command(name="export", description=t("command.owner_export"))
+    @app_commands.describe(
+        server_id=t("command.server_id_option"),
+        include_media=t("command.include_media_option"),
+    )
+    async def owner_export(
+        interaction: discord.Interaction,
+        server_id: str,
+        include_media: bool = True,
+    ):
+        if not await require_bot_owner(bot, interaction):
+            return
+        guild_id = parse_guild_id(server_id)
+        if guild_id is None:
+            await interaction.response.send_message(t("error.server_id"), ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        data = await bot.db.export_guild_data(guild_id, include_media=include_media)
+        if data is None:
+            await interaction.followup.send(t("error.no_server_data", id=guild_id))
+            return
+        guild = bot.get_guild(guild_id)
+        resolved_name = guild.name if guild else data["settings"].get("guild_name")
+        display_name = _server_name(resolved_name)
+        max_bytes = getattr(interaction, "filesize_limit", None) or DEFAULT_EXPORT_MAX_BYTES
+        try:
+            archive = build_server_export_zips(
+                data,
+                guild_name=resolved_name,
+                include_media=include_media,
+                max_bytes=max_bytes,
+            )
+        except ValueError as error:
+            await interaction.followup.send(t(str(error)))
+            return
+        summary_text = t(
+            "result.export_summary",
+            name=display_name,
+            id=guild_id,
+            birthdays=archive.birthday_count,
+            media=archive.included_media_count,
+            deliveries=archive.delivery_count,
+            parts=len(archive.parts),
+        )
+        if archive.skipped_media:
+            summary_text += "\n" + _format_skipped_media_note(archive.skipped_media)
+        first = archive.parts[0]
+        await interaction.followup.send(
+            summary_text,
+            file=discord.File(io.BytesIO(first.data), filename=first.filename),
+        )
+        total = len(archive.parts)
+        for index, part in enumerate(archive.parts[1:], start=2):
+            await interaction.followup.send(
+                t(
+                    "result.export_part",
+                    name=display_name,
+                    id=guild_id,
+                    part=index,
+                    total=total,
+                ),
+                file=discord.File(io.BytesIO(part.data), filename=part.filename),
+            )
+
+    @owner.command(name="leave", description=t("command.owner_leave"))
+    @app_commands.describe(
+        server_id=t("command.server_id_option"),
+        delete_data=t("command.delete_data_option"),
+    )
+    async def owner_leave(
+        interaction: discord.Interaction,
+        server_id: str,
+        delete_data: bool = False,
+    ):
+        if not await require_bot_owner(bot, interaction):
+            return
+        guild_id = parse_guild_id(server_id)
+        if guild_id is None:
+            await interaction.response.send_message(t("error.server_id"), ephemeral=True)
+            return
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            await interaction.response.send_message(
+                t("error.server_not_connected", id=guild_id), ephemeral=True
+            )
+            return
+        await interaction.response.defer()
+        summary = await bot.db.server_summary(guild_id)
+        name = _server_name(guild.name)
+        if summary is None:
+            prompt = t("confirm.leave_no_data", name=name, id=guild_id)
+        else:
+            key = "confirm.leave_delete" if delete_data else "confirm.leave_keep"
+            prompt = t(key, name=name, id=guild_id, summary=_left_summary_text(summary))
+        view = ConfirmLeaveView(bot, interaction.user.id, guild_id, delete_data)
+        await interaction.followup.send(prompt, view=view)
+
+    bot.tree.add_command(owner)

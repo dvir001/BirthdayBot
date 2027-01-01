@@ -114,3 +114,134 @@ async def test_retention_and_rejoin(db):
     await db.cleanup()
     assert await db.get_profile(1, 2) is None
     assert (await db.get_profile(4, 2))["left_at"] is None
+
+
+async def test_server_summaries_and_guild_names(db):
+    await db.save_profile(
+        1, 2, 5, 1, "UTC", ["day"], b"video", "birthday.mp4", guild_name="Guild One"
+    )
+    await db.configure(1, channel_id=3, enabled=True)
+    await db.save_profile(1, 5, 6, 7, "UTC", [], None, None)
+    profile = await db.get_profile(1, 2)
+    event = Event("birthday", date(2027, 5, 1), datetime(2027, 5, 1, 12, tzinfo=UTC))
+    assert await db.claim(profile, event, 3)
+
+    # Updating names only touches guilds that already have saved data.
+    await db.sync_guild_names([(1, "Renamed One"), (999, "Unsaved Guild")])
+    await db.update_guild_name(888, "Also Unsaved")
+
+    summaries = await db.server_summaries()
+    assert summaries == [
+        {
+            "guild_id": 1,
+            "guild_name": "Renamed One",
+            "channel_id": 3,
+            "enabled": True,
+            "birthday_count": 2,
+            "media_count": 1,
+            "delivery_count": 1,
+        }
+    ]
+    assert await db.server_summary(1) == summaries[0]
+    assert await db.server_summary(999) is None
+
+
+async def test_transfer_guild_data_moves_and_keeps_target_conflicts(db):
+    # Source server (1): user 2 (conflicts with target) and user 3 (unique to source).
+    await db.save_profile(
+        1, 2, 5, 1, "UTC", ["day"], b"src-media-2", "src2.png", guild_name="Source"
+    )
+    await db.save_profile(1, 3, 8, 15, "Asia/Jerusalem", ["week"], b"src-media-3", "src3.mp4")
+    await db.configure(1, channel_id=10, enabled=True)
+    await db.claim(
+        await db.get_profile(1, 2),
+        Event("birthday", date(2027, 5, 1), datetime(2027, 5, 1, 12, tzinfo=UTC)),
+        10,
+    )
+    await db.claim(
+        await db.get_profile(1, 3),
+        Event("birthday", date(2027, 8, 15), datetime(2027, 8, 15, 9, tzinfo=UTC)),
+        10,
+    )
+    await db.membership(1, 3, False)
+
+    # Target server (4): already configured and has user 2.
+    await db.save_profile(4, 2, 11, 20, "Europe/London", [], b"tgt-media-2", "tgt2.png")
+    await db.configure(4, channel_id=40, enabled=True, guild_name="Old Target")
+
+    result = await db.transfer_guild_data(1, 4, target_guild_name="New Target")
+    assert result == {
+        "transferred_birthdays": 1,
+        "skipped_birthdays": 1,
+        "transferred_deliveries": 1,
+    }
+
+    # Source is completely deleted.
+    assert await db.settings(1) is None
+    assert await db.get_profile(1, 2) is None
+    assert await db.get_profile(1, 3) is None
+
+    # Target preserves channel/enabled, keeps user 2, moves user 3 with left_at cleared.
+    target_settings = await db.settings(4)
+    assert target_settings == {
+        "guild_id": 4,
+        "channel_id": 40,
+        "enabled": True,
+        "guild_name": "New Target",
+    }
+    kept = await db.get_profile(4, 2, media=True)
+    assert (kept["month"], kept["day"], kept["media"]) == (11, 20, b"tgt-media-2")
+    moved = await db.get_profile(4, 3, media=True)
+    assert (moved["month"], moved["day"], moved["media"], moved["left_at"]) == (
+        8,
+        15,
+        b"src-media-3",
+        None,
+    )
+    # Only moved user 3's delivery transferred; conflicting user 2's source delivery did not.
+    target_export = await db.export_guild_data(4, include_media=False)
+    assert [(d["user_id"], d["birthday"]) for d in target_export["deliveries"]] == [
+        (3, date(2027, 8, 15))
+    ]
+
+    # Transferring from a server with no data returns None.
+    assert await db.transfer_guild_data(1, 4) is None
+
+    # Transferring to a brand-new server leaves target channel unset and scheduling disabled.
+    result2 = await db.transfer_guild_data(4, 5, target_guild_name="Fresh Target")
+    assert result2 == {
+        "transferred_birthdays": 2,
+        "skipped_birthdays": 0,
+        "transferred_deliveries": 1,
+    }
+    assert await db.settings(5) == {
+        "guild_id": 5,
+        "channel_id": None,
+        "enabled": False,
+        "guild_name": "Fresh Target",
+    }
+
+
+async def test_export_and_delete_guild_data(db):
+    await db.save_profile(
+        1, 2, 5, 1, "UTC", ["day"], b"video", "birthday.mp4", guild_name="Export Guild"
+    )
+    await db.configure(1, channel_id=3, enabled=True)
+    await db.claim(
+        await db.get_profile(1, 2),
+        Event("birthday", date(2027, 5, 1), datetime(2027, 5, 1, 12, tzinfo=UTC)),
+        3,
+    )
+
+    with_media = await db.export_guild_data(1, include_media=True)
+    assert with_media["settings"]["guild_name"] == "Export Guild"
+    assert with_media["birthdays"][0]["media"] == b"video"
+    assert len(with_media["deliveries"]) == 1
+
+    without_media = await db.export_guild_data(1, include_media=False)
+    assert without_media["birthdays"][0]["media"] is None
+    assert without_media["birthdays"][0]["media_name"] == "birthday.mp4"
+
+    assert await db.delete_guild_data(1) is True
+    assert await db.delete_guild_data(1) is False
+    assert await db.export_guild_data(1) is None

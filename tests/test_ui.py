@@ -1,20 +1,27 @@
 import re
 from datetime import UTC, date, datetime, time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-from birthdaybot.bot import BirthdayBot
+import discord
+import pytest
+
+from birthdaybot.bot import BirthdayBot, parse_owner_ids
 from birthdaybot.ui import (
     REGION_PREFIXES,
     TIMEZONES,
     AnnouncementTimeModal,
     BirthdayModal,
+    ConfirmLeaveView,
+    ConfirmTransferView,
     Dashboard,
     NoticeButton,
     TimezoneWizard,
     birthday_list,
     notice_view,
+    parse_guild_id,
     region_timezones,
+    server_list_pages,
     timezone_groups,
 )
 
@@ -115,10 +122,26 @@ async def test_commands_register_without_login():
         "birthday",
         "birthdays",
         "birthday-admin",
+        "bot-owner",
     }
     assert not bot.intents.members
     assert not bot.intents.message_content
     assert len(bot.tree.get_command("birthday-admin").commands) == 2
+    owner = bot.tree.get_command("bot-owner")
+    assert {sub.name for sub in owner.commands} == {"servers", "transfer", "export", "leave"}
+    assert (
+        owner.allowed_contexts.guild,
+        owner.allowed_contexts.dm_channel,
+        owner.allowed_contexts.private_channel,
+    ) == (False, True, False)
+    assert owner.to_dict(bot.tree)["contexts"] == [1]
+    for command in bot.tree.get_commands():
+        assert len(command.description) <= 100
+        if isinstance(command, discord.app_commands.Group):
+            for sub in command.commands:
+                assert len(sub.description) <= 100
+                for param in sub.parameters:
+                    assert len(param.description) <= 100
     await bot.close()
 
 
@@ -223,3 +246,329 @@ async def test_expired_notice_cannot_pause_new_settings():
     await NoticeButton("pause", 1, 2, date(2001, 1, 1)).callback(interaction)
     db.set_enabled.assert_not_awaited()
     db.skip.assert_not_awaited()
+
+
+def test_parse_owner_ids():
+    assert parse_owner_ids(None) == frozenset()
+    assert parse_owner_ids("   ") == frozenset()
+    assert parse_owner_ids("123456789012345678") == frozenset({123456789012345678})
+    assert parse_owner_ids(" 111, 222 ,111, ") == frozenset({111, 222})
+    for bad in ("abc", "0", "-5", "111 222", "123_456"):
+        with pytest.raises(ValueError, match="BOT_OWNER_IDS"):
+            parse_owner_ids(bad)
+
+
+def test_parse_guild_id():
+    assert parse_guild_id(" 123456789012345678 ") == 123456789012345678
+    for bad in ("", "0", "-1", "abc", "12 34"):
+        assert parse_guild_id(bad) is None
+
+
+async def test_setup_hook_excludes_dm_only_commands_from_test_guild_sync(monkeypatch):
+    bot = BirthdayBot("postgresql://localhost/test", test_guild_id=999)
+    bot.db = SimpleNamespace(open=AsyncMock(), close=AsyncMock())
+    sync = AsyncMock()
+    monkeypatch.setattr(bot.tree, "sync", sync)
+    monkeypatch.setattr(bot.schedule, "start", Mock())
+    monkeypatch.setattr(bot.schedule, "cancel", Mock())
+    monkeypatch.setattr(bot.schedule, "get_task", Mock(return_value=None))
+
+    await bot.setup_hook()
+
+    sync.assert_awaited_once()
+    guild = sync.await_args.kwargs["guild"]
+    assert guild.id == 999
+    guild_commands = {command.name for command in bot.tree.get_commands(guild=guild)}
+    assert guild_commands == {"birthday", "birthdays", "birthday-admin"}
+    await bot.close()
+
+
+def test_server_list_pages_formats_connected_and_left_servers():
+    guilds = [
+        SimpleNamespace(id=200, name="Zeta"),
+        SimpleNamespace(id=100, name="Alpha *Guild*"),
+    ]
+    summaries = [
+        {
+            "guild_id": 100,
+            "guild_name": "Alpha *Guild*",
+            "channel_id": 50,
+            "enabled": True,
+            "birthday_count": 3,
+            "media_count": 1,
+            "delivery_count": 4,
+        },
+        {
+            "guild_id": 300,
+            "guild_name": "Old Guild",
+            "channel_id": 60,
+            "enabled": False,
+            "birthday_count": 2,
+            "media_count": 0,
+            "delivery_count": 5,
+        },
+        {
+            "guild_id": 400,
+            "guild_name": None,
+            "channel_id": None,
+            "enabled": False,
+            "birthday_count": 0,
+            "media_count": 0,
+            "delivery_count": 0,
+        },
+    ]
+
+    pages = server_list_pages(guilds, summaries)
+    assert len(pages) == 1
+    body = pages[0]
+    assert "**Connected servers (2)**" in body
+    assert (
+        "- Alpha \\*Guild\\* (`100`) — 3 birthdays (1 media), 4 deliveries, scheduling Enabled"
+        in body
+    )
+    assert "- Zeta (`200`) — no saved data" in body
+    assert "**Left servers with saved data (2)**" in body
+    assert "- Old Guild (`300`) — 2 birthdays (0 media), 5 deliveries" in body
+    assert "- Unknown server (`400`) — 0 birthdays (0 media), 0 deliveries" in body
+
+    split_pages = server_list_pages(guilds, summaries, limit=120)
+    assert len(split_pages) > 1
+    assert all(len(page) <= 120 for page in split_pages)
+
+
+async def test_owner_commands_enforce_dm_and_owner_ids():
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    bot.db = SimpleNamespace(server_summaries=AsyncMock(return_value=[]), close=AsyncMock())
+    servers_cmd = bot.tree.get_command("bot-owner").get_command("servers")
+
+    guild_interaction = SimpleNamespace(
+        guild_id=10,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await servers_cmd.callback(guild_interaction)
+    guild_interaction.response.send_message.assert_awaited_once()
+    assert "direct message" in guild_interaction.response.send_message.await_args.args[0]
+    bot.db.server_summaries.assert_not_awaited()
+
+    stranger_interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=99),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await servers_cmd.callback(stranger_interaction)
+    stranger_interaction.response.send_message.assert_awaited_once()
+    assert "bot owners" in stranger_interaction.response.send_message.await_args.args[0]
+    bot.db.server_summaries.assert_not_awaited()
+
+    owner_interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await servers_cmd.callback(owner_interaction)
+    bot.db.server_summaries.assert_awaited_once()
+    owner_interaction.followup.send.assert_awaited_once()
+    await bot.close()
+
+
+async def test_owner_transfer_confirms_and_moves_data(monkeypatch):
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    source_summary = {
+        "guild_id": 100,
+        "guild_name": "Old Server",
+        "channel_id": 10,
+        "enabled": True,
+        "birthday_count": 3,
+        "media_count": 1,
+        "delivery_count": 2,
+    }
+    bot.db = SimpleNamespace(
+        server_summary=AsyncMock(return_value=source_summary),
+        transfer_guild_data=AsyncMock(
+            return_value={
+                "transferred_birthdays": 2,
+                "skipped_birthdays": 1,
+                "transferred_deliveries": 2,
+            }
+        ),
+        close=AsyncMock(),
+    )
+    target_guild = SimpleNamespace(id=200, name="New Server")
+    monkeypatch.setattr(bot, "get_guild", lambda gid: target_guild if gid == 200 else None)
+
+    transfer_cmd = bot.tree.get_command("bot-owner").get_command("transfer")
+    interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await transfer_cmd.callback(interaction, "100", "200")
+
+    view = interaction.followup.send.await_args.kwargs["view"]
+    assert isinstance(view, ConfirmTransferView)
+    confirm_interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    assert await view.interaction_check(confirm_interaction)
+    await view.confirm.callback(confirm_interaction)
+
+    bot.db.transfer_guild_data.assert_awaited_once_with(100, 200, target_guild_name="New Server")
+    result_text = confirm_interaction.edit_original_response.await_args.kwargs["content"]
+    assert "2 birthdays moved" in result_text
+    assert "1 existing target birthdays kept" in result_text
+    await bot.close()
+
+
+async def test_owner_export_sends_zip_parts_and_skipped_note(monkeypatch):
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    export_data = {
+        "settings": {
+            "guild_id": 100,
+            "guild_name": "Archive Guild",
+            "channel_id": 5,
+            "enabled": True,
+        },
+        "birthdays": [
+            {
+                "user_id": 1,
+                "month": 1,
+                "day": 2,
+                "timezone": "UTC",
+                "announcement_time": time(12),
+                "reminders": [],
+                "enabled": True,
+                "skip_date": None,
+                "left_at": None,
+                "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+                "media": b"a" * 500,
+                "media_name": "birthday-media.png",
+            },
+            {
+                "user_id": 2,
+                "month": 3,
+                "day": 4,
+                "timezone": "UTC",
+                "announcement_time": time(12),
+                "reminders": [],
+                "enabled": True,
+                "skip_date": None,
+                "left_at": None,
+                "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+                "media": b"b" * 500,
+                "media_name": "birthday-media.png",
+            },
+            {
+                "user_id": 3,
+                "month": 5,
+                "day": 6,
+                "timezone": "UTC",
+                "announcement_time": time(12),
+                "reminders": [],
+                "enabled": True,
+                "skip_date": None,
+                "left_at": None,
+                "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+                "media": b"c" * 2000,
+                "media_name": "birthday-media.mp4",
+            },
+        ],
+        "deliveries": [],
+    }
+    bot.db = SimpleNamespace(
+        export_guild_data=AsyncMock(return_value=export_data),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(bot, "get_guild", lambda gid: None)
+
+    export_cmd = bot.tree.get_command("bot-owner").get_command("export")
+    interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        filesize_limit=1000,
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await export_cmd.callback(interaction, "100", True)
+
+    bot.db.export_guild_data.assert_awaited_once_with(100, include_media=True)
+    calls = interaction.followup.send.await_args_list
+    assert len(calls) >= 2
+    assert "Skipped 1 media file(s)" in calls[0].args[0]
+    assert "3" in calls[0].args[0]
+    assert calls[0].kwargs["file"].filename.startswith("birthdaybot-server-100-part1-of-")
+    await bot.close()
+
+
+async def test_owner_leave_keeps_or_deletes_data(monkeypatch):
+    bot = BirthdayBot("postgresql://localhost/test", owner_ids={42})
+    summary = {
+        "guild_id": 100,
+        "guild_name": "Bye Guild",
+        "channel_id": 5,
+        "enabled": True,
+        "birthday_count": 1,
+        "media_count": 0,
+        "delivery_count": 0,
+    }
+    guild = SimpleNamespace(id=100, name="Bye Guild", leave=AsyncMock())
+    bot.db = SimpleNamespace(
+        server_summary=AsyncMock(return_value=summary),
+        update_guild_name=AsyncMock(),
+        delete_guild_data=AsyncMock(return_value=True),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(bot, "get_guild", lambda gid: guild if gid == 100 else None)
+
+    leave_cmd = bot.tree.get_command("bot-owner").get_command("leave")
+
+    # Default: keep saved data
+    interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await leave_cmd.callback(interaction, "100", False)
+    view = interaction.followup.send.await_args.kwargs["view"]
+    assert isinstance(view, ConfirmLeaveView)
+    confirm_interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await view.confirm.callback(confirm_interaction)
+    bot.db.update_guild_name.assert_awaited_once_with(100, "Bye Guild")
+    guild.leave.assert_awaited_once()
+    bot.db.delete_guild_data.assert_not_awaited()
+    assert "kept" in confirm_interaction.edit_original_response.await_args.kwargs["content"]
+
+    # Optional: delete_data=True
+    guild.leave.reset_mock()
+    interaction2 = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await leave_cmd.callback(interaction2, "100", True)
+    view2 = interaction2.followup.send.await_args.kwargs["view"]
+    confirm_interaction2 = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=42),
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await view2.confirm.callback(confirm_interaction2)
+    guild.leave.assert_awaited_once()
+    bot.db.delete_guild_data.assert_awaited_once_with(100)
+    assert "deleted" in confirm_interaction2.edit_original_response.await_args.kwargs["content"]
+    await bot.close()
