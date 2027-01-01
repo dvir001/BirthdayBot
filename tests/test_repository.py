@@ -17,6 +17,7 @@ def test_deployment_uses_published_image_and_private_database():
     assert "ports" not in database
     assert app["read_only"]
     assert app["environment"]["MAX_MEDIA_MB"] == "${MAX_MEDIA_MB:-10}"
+    assert app["environment"]["BOT_OWNER_IDS"] == "${BOT_OWNER_IDS:-}"
 
 
 def test_schema_removes_legacy_media_size_constraints():
@@ -24,6 +25,7 @@ def test_schema_removes_legacy_media_size_constraints():
     assert "media BYTEA CHECK" not in schema
     assert "DROP CONSTRAINT IF EXISTS birthdays_media_check" in schema
     assert "DROP CONSTRAINT IF EXISTS birthdays_video_check" in schema
+    assert "ADD COLUMN IF NOT EXISTS guild_name TEXT" in schema
 
 
 def test_workflows_pin_actions_and_publish_both_architectures():
